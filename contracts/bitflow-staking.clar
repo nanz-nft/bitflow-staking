@@ -192,3 +192,218 @@
         (ok true)
     )
 )
+
+(define-public (stake (amount uint))
+    (begin
+        ;; Protocol state validation
+        (asserts! (var-get pool-active) (err ERR-POOL-INACTIVE))
+        
+        ;; Stake amount validation
+        (asserts! (>= amount MINIMUM-STAKE-AMOUNT) (err ERR-MINIMUM-STAKE))
+        
+        (let 
+            (
+                (current-balance (default-to u0 (map-get? staker-balances tx-sender)))
+                (new-balance (+ current-balance amount))
+            )
+            ;; Update staker balance and protocol state
+            (map-set staker-balances tx-sender new-balance)
+            (var-set total-staked (+ (var-get total-staked) amount))
+            
+            ;; Risk management update
+            (update-risk-score tx-sender amount)
+            
+            ;; Insurance coverage enrollment
+            (if (var-get insurance-active)
+                (map-set insurance-coverage tx-sender amount)
+                true
+            )
+            
+            ;; Emit staking event
+            (print {
+                event: "stake-deposited",
+                staker: tx-sender,
+                amount: amount,
+                new-balance: new-balance
+            })
+            
+            (ok true)
+        )
+    )
+)
+
+(define-public (unstake (amount uint))
+    (let 
+        (
+            (current-balance (default-to u0 (map-get? staker-balances tx-sender)))
+        )
+        ;; Validation checks
+        (asserts! (var-get pool-active) (err ERR-POOL-INACTIVE))
+        (asserts! (>= current-balance amount) (err ERR-INSUFFICIENT-BALANCE))
+        
+        ;; Process pending rewards before unstaking
+        (try! (claim-rewards))
+        
+        ;; Update balances and state
+        (map-set staker-balances tx-sender (- current-balance amount))
+        (var-set total-staked (- (var-get total-staked) amount))
+        
+        ;; Update insurance coverage
+        (if (var-get insurance-active)
+            (map-set insurance-coverage tx-sender (- current-balance amount))
+            true
+        )
+        
+        ;; Emit unstaking event
+        (print {
+            event: "stake-withdrawn",
+            staker: tx-sender,
+            amount: amount,
+            remaining-balance: (- current-balance amount)
+        })
+        
+        (ok true)
+    )
+)
+
+(define-public (distribute-yield)
+    (begin
+        ;; Authorization and state validation
+        (asserts! (is-eq tx-sender contract-owner) (err ERR-OWNER-ONLY))
+        (asserts! (var-get pool-active) (err ERR-POOL-INACTIVE))
+        (try! (check-yield-availability))
+        
+        (let 
+            (
+                (current-block stacks-block-height)
+                (blocks-passed (- current-block (var-get last-distribution-block)))
+                (total-yield-amount (calculate-yield (var-get total-staked) blocks-passed))
+            )
+            ;; Update yield state
+            (var-set total-yield (+ (var-get total-yield) total-yield-amount))
+            (var-set last-distribution-block current-block)
+            
+            ;; Record distribution in history
+            (map-set yield-distribution-history current-block {
+                block: current-block,
+                amount: total-yield-amount,
+                apy: (var-get yield-rate)
+            })
+            
+            ;; Emit yield distribution event
+            (print {
+                event: "yield-distributed",
+                total-yield: total-yield-amount,
+                block: current-block,
+                apy: (var-get yield-rate)
+            })
+            
+            (ok total-yield-amount)
+        )
+    )
+)
+
+(define-public (claim-rewards)
+    (begin
+        (asserts! (var-get pool-active) (err ERR-POOL-INACTIVE))
+        
+        (let 
+            (
+                (staker-balance (default-to u0 (map-get? staker-balances tx-sender)))
+                (current-rewards (default-to u0 (map-get? staker-rewards tx-sender)))
+                (blocks-passed (- stacks-block-height (var-get last-distribution-block)))
+                (new-rewards (calculate-yield staker-balance blocks-passed))
+                (total-rewards (+ current-rewards new-rewards))
+            )
+            (asserts! (> total-rewards u0) (err ERR-NO-YIELD-AVAILABLE))
+            
+            ;; Update rewards and balance
+            (map-set staker-rewards tx-sender u0)
+            (map-set staker-balances tx-sender (+ staker-balance total-rewards))
+            
+            ;; Emit rewards claim event
+            (print {
+                event: "rewards-claimed",
+                staker: tx-sender,
+                rewards: total-rewards
+            })
+            
+            (ok total-rewards)
+        )
+    )
+)
+
+;; TRANSFER & ALLOWANCE FUNCTIONS
+(define-public (transfer (amount uint) (sender principal) (recipient principal) (memo (optional (buff 34))))
+    (begin
+        ;; Authorization validation
+        (asserts! (is-eq tx-sender sender) (err ERR-UNAUTHORIZED))
+        
+        ;; Execute internal transfer
+        (try! (transfer-internal amount sender recipient))
+        
+        ;; Handle optional memo
+        (match memo to-print (print to-print) 0x)
+        
+        ;; Emit transfer event
+        (print {
+            event: "token-transfer",
+            sender: sender,
+            recipient: recipient,
+            amount: amount
+        })
+        
+        (ok true)
+    )
+)
+
+(define-public (set-token-uri (new-uri (optional (string-utf8 256))))
+    (begin
+        ;; Owner validation
+        (asserts! (is-eq tx-sender contract-owner) (err ERR-OWNER-ONLY))
+        
+        ;; URI validation and update
+        (match new-uri 
+            uri (begin
+                (asserts! (<= (len uri) MAX-TOKEN-URI-LENGTH) (err ERR-INVALID-URI))
+                (print {
+                    event: "token-uri-updated",
+                    new-uri: uri
+                })
+                (ok (var-set token-uri (some uri)))
+            )
+            (ok (var-set token-uri none))
+        )
+    )
+)
+
+;; READ-ONLY QUERY FUNCTIONS
+(define-read-only (get-staker-balance (staker principal))
+    (ok (default-to u0 (map-get? staker-balances staker)))
+)
+
+(define-read-only (get-staker-rewards (staker principal))
+    (ok (default-to u0 (map-get? staker-rewards staker)))
+)
+
+(define-read-only (get-pool-stats)
+    (ok {
+        total-staked: (var-get total-staked),
+        total-yield: (var-get total-yield),
+        current-rate: (var-get yield-rate),
+        pool-active: (var-get pool-active),
+        insurance-active: (var-get insurance-active),
+        insurance-balance: (var-get insurance-fund-balance)
+    })
+)
+
+(define-read-only (get-risk-score (staker principal))
+    (ok (default-to u0 (map-get? risk-scores staker)))
+)
+
+;; CONTRACT INITIALIZATION
+(begin
+    (var-set pool-active false)
+    (var-set insurance-active false)
+    (var-set last-distribution-block stacks-block-height)
+)
